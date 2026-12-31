@@ -327,3 +327,6 @@ error.glsl
 
 # C# Dev Kit cache file
 *.lscache
+
+# Local companion game: characters, memory, key, world database
+/local-data/
