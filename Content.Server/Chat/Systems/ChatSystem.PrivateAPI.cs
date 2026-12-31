@@ -20,7 +20,8 @@ public sealed partial class ChatSystem
         ChatTransmitRange range,
         string? nameOverride,
         bool hideLog = false,
-        bool ignoreActionBlocker = false
+        bool ignoreActionBlocker = false,
+        bool fromPlayer = false
         )
     {
         if (!_actionBlocker.CanSpeak(source) && !ignoreActionBlocker)
@@ -59,6 +60,9 @@ public sealed partial class ChatSystem
             ("message", FormattedMessage.EscapeText(message)));
 
         SendInVoiceRange(ChatChannel.Local, message, wrappedMessage, source, range);
+
+        if (fromPlayer && range == ChatTransmitRange.Normal)
+            RaiseLocalEvent(new PlayerLocalLine(source, InGameICChatType.Speak, message));
 
         var ev = new EntitySpokeEvent(source, message, originalMessage, null, null);
         RaiseLocalEvent(source, ev, true);
@@ -209,7 +213,18 @@ public sealed partial class ChatSystem
         bool checkEmote = true,
         bool ignoreActionBlocker = false,
         NetUserId? author = null
-        )
+        ) => SendLocalEmote(source, action, range, nameOverride, hideLog, checkEmote, ignoreActionBlocker, author, false);
+
+    private void SendLocalEmote(
+        EntityUid source,
+        string action,
+        ChatTransmitRange range,
+        string? nameOverride,
+        bool hideLog,
+        bool checkEmote,
+        bool ignoreActionBlocker,
+        NetUserId? author,
+        bool fromPlayer)
     {
         if (!_actionBlocker.CanEmote(source) && !ignoreActionBlocker)
             return;
@@ -230,6 +245,9 @@ public sealed partial class ChatSystem
             return;
 
         SendInVoiceRange(ChatChannel.Emotes, action, wrappedMessage, source, range, author);
+        if (fromPlayer && range == ChatTransmitRange.Normal)
+            RaiseLocalEvent(new PlayerLocalLine(source, InGameICChatType.Emote, action));
+
         if (!hideLog)
             if (name != Name(source))
                 _adminLogger.Add(LogType.Chat, LogImpact.Low, $"Emote from {source} as {name}: {action}");
@@ -292,3 +310,7 @@ public sealed partial class ChatSystem
         _chatManager.ChatMessageToMany(ChatChannel.Dead, message, wrappedMessage, source, hideChat, true, clients.ToList(), author: player.UserId);
     }
 }
+
+
+/// <summary>Accepted local speech and custom emotes only. Does not relay radio, whisper or mind traffic.</summary>
+public sealed record PlayerLocalLine(EntityUid Speaker, InGameICChatType Kind, string Message);

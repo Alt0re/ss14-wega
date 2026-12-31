@@ -2,6 +2,12 @@
 <img alt="Space Station 14" width="880" height="300" src="https://raw.githubusercontent.com/space-wizards/asset-dump/de329a7898bb716b9d5ba9a0cd07f38e61f1ed05/github-logo.svg">
 </div>
 
+## Локальный RP-собеседник
+
+[Запуск, карточка персонажа и подключение API](Tools/Companion/README.md) · [Пример карточки](Tools/Companion/card.example.json)
+
+В этом форке можно вызвать одного серверного NPC через F8 командой `companion demo`. В демо используются готовые реакции. Обмен с моделью включается отдельно.
+
 ### **Corvax** — первый русскоязычный проект в мире Space Station 14.
 
 **Wega** — первый официальный **ERP**-сервер от Corvax, где **ERP — это не обязательный элемент**, а **опциональная механика** для тех, кто хочет добавить глубины и эмоций в свою игровую сессию.
