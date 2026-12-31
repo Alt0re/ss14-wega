@@ -8,6 +8,7 @@ using Content.Shared.Popups;
 using Content.Shared.Verbs;
 using Robust.Shared.Network;
 using Robust.Shared.Player;
+using Robust.Shared.Prototypes;
 using Robust.Shared.Timing;
 
 namespace Content.Shared.Interaction;
@@ -170,6 +171,9 @@ public sealed partial class InteractionActionSystem : EntitySystem
             effect.Apply(user, target, EntityManager);
         }
 
+        var performed = new InteractionActionPerformedEvent(user, target, action);
+        RaiseLocalEvent(target, ref performed);
+
         if (action.Cooldown > 0)
         {
             if (TryComp<InteractionActionsComponent>(target, out var interactionComp))
@@ -178,6 +182,20 @@ public sealed partial class InteractionActionSystem : EntitySystem
                 Dirty(target, interactionComp);
             }
         }
+    }
+
+    /// <summary>
+    /// Performs one action for an entity without a player, with the same conditions and cooldown as the verb menu.
+    /// </summary>
+    public bool TryPerform(ProtoId<InteractionActionPrototype> action, EntityUid user, EntityUid target)
+    {
+        if (!_net.IsServer || user == target || !TryComp<InteractionActionsComponent>(target, out var component) ||
+            !ProtoMan.TryIndex(action, out var proto) ||
+            !GetAvailableActions(user, (target, component)).Contains(proto))
+            return false;
+
+        TryExecuteAction(proto, user, target);
+        return true;
     }
 
     private Verb CreateVerbFromAction(InteractionActionPrototype action, EntityUid user, EntityUid target)
@@ -194,3 +212,7 @@ public sealed partial class InteractionActionSystem : EntitySystem
         };
     }
 }
+
+/// <summary>Raised on the target after an interaction panel action took effect.</summary>
+[ByRefEvent]
+public readonly record struct InteractionActionPerformedEvent(EntityUid User, EntityUid Target, InteractionActionPrototype Action);

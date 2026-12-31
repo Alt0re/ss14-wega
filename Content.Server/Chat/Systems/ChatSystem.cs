@@ -222,7 +222,7 @@ public sealed partial class ChatSystem : SharedChatSystem
         // Was there an emote in the message? If so, send it.
         if (player != null && emoteStr != message && emoteStr != null)
         {
-            SendEntityEmote(source, emoteStr, range, nameOverride, ignoreActionBlocker);
+            SendLocalEmote(source, emoteStr, range, nameOverride, ignoreActionBlocker, true, false, null, player.AttachedEntity == source); // AI companion hears emotes typed as smileys
         }
 
         // This can happen if the entire string is sanitized out.
@@ -254,7 +254,7 @@ public sealed partial class ChatSystem : SharedChatSystem
                 SendEntitySpeak(source, message, range, nameOverride, hideLog, ignoreActionBlocker, player?.AttachedEntity == source);
                 break;
             case InGameICChatType.Whisper:
-                SendEntityWhisper(source, message, range, null, nameOverride, hideLog, ignoreActionBlocker);
+                SendEntityWhisper(source, message, range, null, nameOverride, hideLog, ignoreActionBlocker, fromPlayer: player?.AttachedEntity == source);
                 break;
             case InGameICChatType.Emote:
                 SendLocalEmote(source, message, range, nameOverride, hideLog, true, ignoreActionBlocker, null,

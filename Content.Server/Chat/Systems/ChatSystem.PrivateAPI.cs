@@ -98,7 +98,8 @@ public sealed partial class ChatSystem
         string? nameOverride,
         bool hideLog = false,
         bool ignoreActionBlocker = false,
-        MindChannelPrototype? mindChannel = null // Corvax-Wega-MindChat
+        MindChannelPrototype? mindChannel = null, // Corvax-Wega-MindChat
+        bool fromPlayer = false
         )
     {
         if (!_actionBlocker.CanSpeak(source) && !ignoreActionBlocker)
@@ -182,6 +183,9 @@ public sealed partial class ChatSystem
 
         _replay.RecordServerMessage(new ChatMessage(ChatChannel.Whisper, message, baseWrappedMessage, GetNetEntity(source), null, MessageRangeHideChatForReplay(range)));
         // Corvax-Wega-SoundInsolation-Edit-end
+
+        if (fromPlayer && range == ChatTransmitRange.Normal)
+            RaiseLocalEvent(new PlayerLocalLine(source, InGameICChatType.Whisper, message));
 
         var ev = new EntitySpokeEvent(source, message, originalMessage, channel, obfuscatedMessage, mindChannel); // Corvax-Wega-MindChat-Edit
         RaiseLocalEvent(source, ev, true);
@@ -312,5 +316,5 @@ public sealed partial class ChatSystem
 }
 
 
-/// <summary>Accepted local speech and custom emotes only. Does not relay radio, whisper or mind traffic.</summary>
+/// <summary>Accepted local speech, whispers and custom emotes of players. Does not relay radio, OOC or mind traffic.</summary>
 public sealed record PlayerLocalLine(EntityUid Speaker, InGameICChatType Kind, string Message);

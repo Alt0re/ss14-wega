@@ -32,36 +32,45 @@ public sealed partial class OfferItemSystem : SharedOfferItemSystem
 
     private void OnGiverInteractUsing(Entity<OfferGiverComponent> ent, ref InteractUsingEvent args)
     {
-        if (!TryComp<OfferGiverComponent>(args.User, out var offer))
-            return;
+        if (TryOfferTo(args.User, args.Target))
+            args.Handled = true;
+    }
 
-        if (!offer.IsOffering || args.User == args.Target || !HasComp<HandsComponent>(args.Target))
-            return;
+    /// <summary>
+    /// Points an active offer at somebody. The receiver still has to accept it.
+    /// </summary>
+    public bool TryOfferTo(EntityUid user, EntityUid target)
+    {
+        if (!TryComp<OfferGiverComponent>(user, out var offer))
+            return false;
 
-        if (!_transform.InRange(args.User, args.Target, offer.MaxOfferDistance))
-            return;
+        if (!offer.IsOffering || user == target || !HasComp<HandsComponent>(target))
+            return false;
 
-        args.Handled = true;
+        if (!_transform.InRange(user, target, offer.MaxOfferDistance))
+            return false;
 
-        offer.Target = args.Target;
+        offer.Target = target;
         offer.IsOffering = false;
-        Dirty(args.User, offer);
+        Dirty(user, offer);
 
-        var receiver = EnsureComp<OfferReceiverComponent>(args.Target);
-        receiver.Offerer = args.User;
+        var receiver = EnsureComp<OfferReceiverComponent>(target);
+        receiver.Offerer = user;
         receiver.Item = offer.Item;
-        Dirty(args.Target, receiver);
+        Dirty(target, receiver);
 
-        _alerts.ShowAlert(args.Target, receiver.Alert);
+        _alerts.ShowAlert(target, receiver.Alert);
 
         if (offer.Item is { } item)
         {
             _popup.PopupEntity(Loc.GetString("offer-item-try-give",
-                ("item", Name(item)), ("target", Identity.Name(args.Target, EntityManager, args.User))), args.User, args.User);
+                ("item", Name(item)), ("target", Identity.Name(target, EntityManager, user))), user, user);
 
             _popup.PopupEntity(Loc.GetString("offer-item-try-give-target",
-                ("user", Identity.Name(args.User, EntityManager, args.Target)), ("item", Name(item))), args.Target, args.Target);
+                ("user", Identity.Name(user, EntityManager, target)), ("item", Name(item))), target, target);
         }
+
+        return true;
     }
 
     private void OnReceiverAlertAcceptOffer(EntityUid uid, OfferReceiverComponent component, AcceptOfferAlertEvent args)
