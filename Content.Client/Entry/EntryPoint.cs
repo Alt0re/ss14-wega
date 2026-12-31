@@ -130,6 +130,11 @@ namespace Content.Client.Entry
             _prototypeManager.RegisterIgnore("nukeopsRole");
             _prototypeManager.RegisterIgnore("stationGoal"); // Corvax-StationGoal
             _prototypeManager.RegisterIgnore("ghostRoleRaffleDecider");
+            foreach (var kind in new[] { "sponsorTier", "ghostTheme" }) // Closed sponsors module
+            {
+                if (!_prototypeManager.HasKind(kind))
+                    _prototypeManager.RegisterIgnore(kind);
+            }
 
             _componentFactory.GenerateNetIds();
             _adminManager.Initialize();

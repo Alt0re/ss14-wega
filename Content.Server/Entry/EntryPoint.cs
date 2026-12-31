@@ -112,6 +112,12 @@ namespace Content.Server.Entry
             _factory.GenerateNetIds();
 
             _proto.RegisterIgnore("parallax");
+            // Types from the closed sponsors module. Without it these files are the only prototype load errors.
+            foreach (var kind in new[] { "sponsorTier", "ghostTheme" })
+            {
+                if (!_proto.HasKind(kind))
+                    _proto.RegisterIgnore(kind);
+            }
 
             _loc.Initialize();
 
