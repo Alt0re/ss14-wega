@@ -210,7 +210,7 @@ var temp = Directory.CreateTempSubdirectory("companion-tests").FullName;
     Check(decorated.ScanDepth == 7 && decorated.Content == "Текст" && decorated.Logic == LoreLogic.NotAny && decorated.Selective, "V3 lorebook with decorators");
     Check(Throws<InvalidDataException>(() => Lorebook.Parse("{}")) != null && Throws<InvalidDataException>(() => Lorebook.Parse("{{")) != null, "bad lorebook rejected");
 
-    var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../Companion"));
+    var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../Resources/Companion"));
     foreach (var file in Directory.Exists(Path.Combine(root, "lorebooks")) ? Directory.GetFiles(Path.Combine(root, "lorebooks"), "*.json") : [])
     {
         var book = Lorebook.Parse(File.ReadAllText(file));
