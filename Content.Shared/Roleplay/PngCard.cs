@@ -70,14 +70,12 @@ public static class PngCard
         key = Encoding.ASCII.GetString(data, start, zero).ToLowerInvariant();
         if (key != "ccv3" && key != "chara")
             return false;
-        try
-        {
-            json = Convert.FromBase64String(Encoding.ASCII.GetString(data, start + zero + 1, length - zero - 1));
-            return json.Length > 0;
-        }
-        catch (FormatException)
-        {
+        // The client sandbox has no FormatException, so nothing here may throw.
+        var text = Encoding.ASCII.GetString(data, start + zero + 1, length - zero - 1);
+        var buffer = new byte[text.Length / 4 * 3 + 3];
+        if (!Convert.TryFromBase64String(text, buffer, out var written) || written == 0)
             return false;
-        }
+        json = buffer[..written];
+        return true;
     }
 }

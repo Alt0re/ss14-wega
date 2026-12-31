@@ -96,6 +96,12 @@ public sealed partial class EscapeUIController : UIController, IOnStateEntered<G
             _options.OpenWindow();
         };
 
+        _escapeWindow.CompanionButton.OnPressed += _ =>
+        {
+            CloseEscapeWindow();
+            _console.ExecuteCommand("companion");
+        };
+
         _escapeWindow.QuitButton.OnPressed += _ =>
         {
             CloseEscapeWindow();

@@ -73,6 +73,12 @@ public sealed partial class CompanionSystem : EntitySystem
         public required CompanionSettings Settings;
         public required ILlmProvider Provider;
         public required string SaveId;
+        public required string Species;
+        public required string CharacterId;
+        public required string PersonaId;
+        public required string Scenario;
+        public required bool Mock;
+        public bool Reload;
         public readonly CancellationTokenSource Cancel = new();
         public readonly Queue<Step> Steps = new();
         public readonly Dictionary<string, EntityUid> Targets = new();
@@ -226,26 +232,20 @@ public sealed partial class CompanionSystem : EntitySystem
             settings.Provider = "mock";
         CharacterCard card;
         Persona persona;
-        var books = new List<Lorebook>();
+        List<Lorebook> books;
         ILlmProvider provider;
         ConversationState? saved = null;
         string saveId;
         try
         {
-            if (_storage.Read(CompanionStorage.Characters, _selection.Character) is not { } cardJson)
+            if (!_storage.Exists(CompanionStorage.Characters, _selection.Character))
                 return "Не выбран персонаж. Открой панель и выбери или импортируй карточку.";
-            card = CharacterCard.Parse(cardJson);
-            persona = _storage.Read(CompanionStorage.Personas, _selection.Persona) is { } personaJson
-                ? Persona.Parse(personaJson) : new Persona();
-            foreach (var id in _selection.Lorebooks)
-            {
-                if (_storage.Read(CompanionStorage.Lorebooks, id) is { } bookJson)
-                    books.Add(Lorebook.Parse(bookJson, id));
-            }
-
+            card = ReadCard(_selection.Character);
+            persona = _storage.Exists(CompanionStorage.Personas, _selection.Persona) ? ReadPersona(_selection.Persona) : new Persona();
             if (persona.Name.Length == 0)
                 persona.Name = Name(owner);
-            saveId = CompanionStorage.Id($"{card.Name}-{persona.Name}-{_selection.Scenario}");
+            books = SelectedBooks();
+            saveId = SaveId(card, persona.Name);
             if (settings.Resume && _storage.Read(CompanionStorage.Sessions, saveId) is { } state)
                 saved = ConversationState.Parse(state);
             provider = CreateProvider(settings);
@@ -279,6 +279,11 @@ public sealed partial class CompanionSystem : EntitySystem
             Settings = settings,
             Provider = provider,
             SaveId = saveId,
+            Species = profile.Species,
+            CharacterId = _selection.Character,
+            PersonaId = _selection.Persona,
+            Scenario = _selection.Scenario,
+            Mock = mock,
             NextIdle = _clock.CurTime + TimeSpan.FromSeconds(20),
             NextSave = _clock.CurTime + TimeSpan.FromMinutes(1),
         };
@@ -291,6 +296,63 @@ public sealed partial class CompanionSystem : EntitySystem
 
         Log.Info($"Companion started: {provider.Name}");
         return $"{card.DisplayName} рядом. Провайдер: {provider.Name}." + (saved != null ? " Прошлая сцена восстановлена." : "");
+    }
+
+    private List<Lorebook> SelectedBooks()
+    {
+        var books = new List<Lorebook>();
+        foreach (var id in _selection.Lorebooks)
+        {
+            if (_storage.Read(CompanionStorage.Lorebooks, id) is { } json)
+                books.Add(Lorebook.Parse(json, id));
+        }
+
+        return books;
+    }
+
+    private string SaveId(CharacterCard card, string player) => CompanionStorage.Id($"{card.Name}-{player}-{_selection.Scenario}");
+
+    /// <summary>Edits made in the panel reach the running character between two turns.</summary>
+    private void Reload()
+    {
+        if (_active is { } s)
+            s.Reload = true;
+    }
+
+    private void ApplyReload(Session s)
+    {
+        s.Reload = false;
+        try
+        {
+            var settings = _settings.Clone();
+            if (s.Mock)
+                settings.Provider = "mock";
+            var card = _storage.Exists(CompanionStorage.Characters, s.CharacterId) ? ReadCard(s.CharacterId) : s.Card;
+            var persona = _storage.Exists(CompanionStorage.Personas, s.PersonaId) ? ReadPersona(s.PersonaId) : new Persona();
+            // Renaming would silently switch to other memories, so names stay until the next call.
+            card.Name = s.Card.Name;
+            card.Nickname = s.Card.Nickname;
+            persona.Name = s.Mind.User;
+            var provider = CreateProvider(settings);
+            var mind = new Conversation(card, persona, SelectedBooks(), settings, Memories(), s.Scenario, s.Species, _tokens,
+                new System.Random(_random.Next()), _clock.CurTime);
+            mind.Import(s.Mind.Export());
+            // A pause caused by a wrong key or address is over once they were changed.
+            if (s.Mind.Paused is { } paused && s.LastError.Length == 0)
+                mind.Pause(paused);
+            if (s.Mind.Pending)
+                mind.React(_clock.CurTime);
+            s.Mind = mind;
+            s.Card = card;
+            s.Settings = settings;
+            s.Provider = provider;
+            s.LastError = "";
+        }
+        catch (Exception e) when (e is LlmException or InvalidDataException or JsonException or IOException)
+        {
+            s.LastError = e.Message;
+            s.Mind.Pause(e.Message);
+        }
     }
 
     private EntityUid SpawnBody(CharacterCard card, HumanoidCharacterProfile profile, EntityUid owner, CompanionSettings settings)
@@ -386,6 +448,7 @@ public sealed partial class CompanionSystem : EntitySystem
     public override void Update(float frameTime)
     {
         base.Update(frameTime);
+        UpdatePanels();
         if (_active is not { } s)
             return;
         if (TerminatingOrDeleted(s.Bot) || HasComp<ActorComponent>(s.Bot))
@@ -424,6 +487,8 @@ public sealed partial class CompanionSystem : EntitySystem
         UpdateFollow(s);
         if (s.Request != null)
             return;
+        if (s.Reload && (!s.Mind.Pending || s.Mind.Paused != null))
+            ApplyReload(s);
 
         var present = IsPresent(s, needSight: !s.Mind.Pending);
         if (s.Mind.Ready(now, present))
@@ -519,22 +584,19 @@ public sealed partial class CompanionSystem : EntitySystem
     private LlmUsage Guess(Turn turn, LlmResult result) =>
         new(turn.Report.Total, _tokens.Count(result.Content), 0, turn.Report.Total, 0, false);
 
-    /// <summary>Settings of a running companion change at once, except those fixed when the body was created.</summary>
-    internal string? ApplySettings(CompanionSettings settings)
+    internal void ApplySettings(CompanionSettings settings)
     {
         _settings = settings;
         _storage.Save("settings.json", settings.ToJson());
-        return _active == null ? null : "Настройки сохранены. Чтобы применить их к персонажу, вызови его заново.";
+        Reload();
     }
 
     internal void ResumeRequests()
     {
         if (_active is not { } s)
             return;
-        // Limits are the usual reason for a pause, so new limits apply immediately.
-        s.Settings.SessionUsd = _settings.SessionUsd;
-        s.Settings.DailyUsd = _settings.DailyUsd;
-        s.Settings.HourlyRequests = _settings.HourlyRequests;
+        // Limits and a wrong key are the usual reasons for a pause, so take the new values.
+        s.Reload = true;
         s.LastError = "";
         s.Mind.Resume();
     }

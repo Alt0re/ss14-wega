@@ -2,6 +2,7 @@
 
 ui-escape-title = Game Menu
 ui-escape-options = Options
+ui-escape-companion = AI companion
 ui-escape-rules = Rules
 ui-escape-guidebook = Guidebook
 ui-escape-wiki = Wiki

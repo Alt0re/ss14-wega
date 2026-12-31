@@ -90,7 +90,7 @@ internal sealed class Conversation
         Tokens = tokens ?? new TokenEstimator();
         Character = card.DisplayName;
         User = persona.Name.Length > 0 ? persona.Name : "собеседник";
-        Scope = new MemoryScope(card.Name.ToLowerInvariant(), User.ToLowerInvariant(), scenario.ToLowerInvariant());
+        Scope = ScopeOf(card, User, scenario);
         Relation = Expand(persona.Relationship);
         _lastActivity = now;
         _context = new LoreContext(card.Job, species, "", card.Name);
@@ -127,6 +127,9 @@ internal sealed class Conversation
             new("Lorebook (постоянный)", Tokens.Count(constant)),
         ];
     }
+
+    public static MemoryScope ScopeOf(CharacterCard card, string player, string scenario) =>
+        new(card.Name.ToLowerInvariant(), player.ToLowerInvariant(), scenario.ToLowerInvariant());
 
     private string Expand(string text) => RpText.Expand(text, Character, User, _random);
 
