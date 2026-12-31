@@ -1,253 +1,543 @@
 // SPDX-License-Identifier: GPL-3.0-only
 using System.IO;
-using System.Net.Http;
+using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Content.Server.Chat.Systems;
 using Content.Server.NPC.Systems;
-using Content.Shared.Audio;
 using Content.Shared.Body;
-using Content.Shared.Chat;
-using Content.Shared.Examine;
 using Content.Shared.GameTicking;
 using Content.Shared.Ghost.Components;
 using Content.Shared.Humanoid;
-using Content.Shared.Interaction;
+using Content.Shared.IdentityManagement;
+using Content.Shared.Mind.Components;
 using Content.Shared.Mobs.Systems;
 using Content.Shared.NPC;
 using Content.Shared.Nutrition.Components;
 using Content.Shared.Preferences;
+using Content.Shared.Roles;
+using Content.Shared.SSDIndicator;
+using Content.Shared.Station;
+using Content.Shared.Station.Systems;
+using Robust.Server.Player;
 using Robust.Shared.Containers;
+using Robust.Shared.ContentPack;
 using Robust.Shared.Enums;
+using Robust.Shared.Map;
+using Robust.Shared.Network;
 using Robust.Shared.Player;
+using Robust.Shared.Prototypes;
+using Robust.Shared.Random;
 using Robust.Shared.Timing;
+using Robust.Shared.Utility;
 
 namespace Content.Server.Roleplay;
 
+/// <summary>Marks the body controlled by the companion.</summary>
 [RegisterComponent]
-public sealed partial class RoleplayCompanionComponent : Component { }
+public sealed partial class RoleplayCompanionComponent : Component;
 
-/// <summary>One opt-in, private conversation per local server. Only this system touches ECS state.</summary>
+/// <summary>Marks the player character the companion is talking to, so its visible actions can be noticed.</summary>
+[RegisterComponent]
+public sealed partial class CompanionPartnerComponent : Component;
+
+/// <summary>
+/// Connects one AI character to the game. All entity access happens here on the game thread;
+/// requests run in the background and are only polled.
+/// </summary>
 public sealed partial class CompanionSystem : EntitySystem
 {
+    public const int MaxImport = 12 * 1024 * 1024;
+
     [Dependency] private IGameTiming _clock = default!;
+    [Dependency] private IPlayerManager _players = default!;
+    [Dependency] private IPrototypeManager _prototypes = default!;
+    [Dependency] private IResourceManager _resources = default!;
+    [Dependency] private IRobustRandom _random = default!;
     [Dependency] private ChatSystem _chat = default!;
     [Dependency] private MobStateSystem _mobs = default!;
     [Dependency] private MetaDataSystem _meta = default!;
-    [Dependency] private HumanoidProfileSystem _profiles = default!;
-    [Dependency] private SharedVisualBodySystem _body = default!;
-    [Dependency] private ExamineSystemShared _examine = default!;
-    [Dependency] private SharedSoundInsulationSystem _sound = default!;
     [Dependency] private SharedContainerSystem _containers = default!;
     [Dependency] private NPCSteeringSystem _steer = default!;
+    [Dependency] private StationSpawningSystem _spawning = default!;
+    [Dependency] private StationSystem _station = default!;
 
-    private sealed class Session(EntityUid owner, ICommonSession player, EntityUid bot,
-        CompanionCard card, CompanionApi? api)
+    private sealed class Session
     {
-        public readonly EntityUid Owner = owner;
-        public readonly ICommonSession Player = player;
-        public readonly EntityUid Bot = bot;
-        public readonly CompanionCard Card = card;
-        public readonly CompanionApi? Api = api;
-        public readonly Dialogue Chat = new(card);
+        public required NetUserId User;
+        public required EntityUid Bot;
+        public required Conversation Mind;
+        public required CharacterCard Card;
+        public required CompanionSettings Settings;
+        public required ILlmProvider Provider;
+        public required string SaveId;
         public readonly CancellationTokenSource Cancel = new();
         public readonly Queue<Step> Steps = new();
         public readonly Dictionary<string, EntityUid> Targets = new();
-        public Task<Step[]>? Request;
+        public EntityUid? Partner;
+        public Turn? Turn;
+        public Task<LlmResult>? Request;
         public TimeSpan NextStep;
-        public TimeSpan? WalkingUntil;
-        public EntityUid? Held;
-        public string State = "Жду реплику или /me";
+        public TimeSpan NextIdle;
+        public TimeSpan NextSave;
+        public TimeSpan NextPain;
+        public string State = "Ждёт";
+        public string LastError = "";
+        public string LastReply = "";
+        public readonly List<string> Notes = [];
+
+        // Body, see CompanionSystem.Actions
+        public SceneView Scene = SceneView.Empty;
+        public bool IdleSteps;
+        public bool Spoke;
+        public bool FailureAnswered;
+        public int IdleGestures;
+        public string LastGesture = "";
+        public EntityUid? Following;
+        public EntityCoordinates? WalkSpot;
+        public TimeSpan WalkUntil;
+        public bool Walking;
+        public TimeSpan? WalkRetry;
+        public bool WalkRetried;
+        public int SpotTries;
+        public EntityCoordinates LastSpot;
+        public TimeSpan? StandUntil;
+        public EntityUid? Offered;
+        public EntityUid? OfferedTo;
+        public EntityUid? Incoming;
+        public TimeSpan OfferUntil;
+        public readonly HashSet<EntityUid> Carried = [];
+
+        // Senses, see CompanionSystem.Perception
+        public TimeSpan NextTouch;
+        public TimeSpan NextGlance;
+        public (EntityUid, GameTick) LastTypedEmote;
+        public (string Text, TimeSpan Until) LastWheelEmote;
+        public readonly List<(string Text, GameTick Tick)> WheelEmotes = [];
     }
 
     private Session? _active;
+    private CompanionStorage _storage = default!;
+    private MemoryStore? _memories;
+    private readonly UsageTracker _usage = new();
+    private readonly TokenEstimator _tokens = new();
+    private CompanionSettings _settings = new();
+    private CompanionSelection _selection = new();
+    private bool _usageDirty;
+
+    /// <summary>Tests replace the network with a script.</summary>
+    internal Func<CompanionSettings, ILlmProvider>? ProviderOverride;
 
     public override void Initialize()
     {
         base.Initialize();
-        SubscribeLocalEvent<PlayerLocalLine>(OnLine);
-        SubscribeLocalEvent<RoleplayCompanionComponent, InteractHandEvent>(OnTouch);
-        SubscribeLocalEvent<GameRunLevelChangedEvent>(ev =>
+        _storage = new CompanionStorage(_resources.UserData);
+        _settings = _storage.Load("settings.json", CompanionSettings.FromJson, () => new CompanionSettings(), Log);
+        _selection = _storage.Load("selection.json",
+            t => JsonSerializer.Deserialize<CompanionSelection>(t, CompanionJson.Options) ?? new CompanionSelection(),
+            () => new CompanionSelection(), Log);
+        _storage.Load("usage.json", t =>
         {
-            if (ev.New == GameRunLevel.PreRoundLobby)
-                Stop();
-        });
+            _usage.Load(t);
+            return true;
+        }, () => false, Log);
+        try
+        {
+            if (!_selection.Seeded)
+            {
+                _storage.Seed(_resources, _selection);
+                SaveSelection();
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log.Warning($"Companion: не удалось подготовить папку данных: {e.Message}");
+        }
+
+        InitializePerception();
+        SubscribeLocalEvent<RoundRestartCleanupEvent>(_ => Stop("Раунд завершён"));
     }
 
     public override void Shutdown()
     {
-        Stop(false);
+        Stop("Сервер остановлен", removeBody: false);
+        FlushUsage();
+        _memories?.Dispose();
+        _memories = null;
         base.Shutdown();
     }
 
-    public string Start(EntityUid owner, bool demo)
-    {
-        if (_active != null)
-            return "Уже запущено. Сначала companion stop.";
-        if (!TryComp<ActorComponent>(owner, out var actor) || !_mobs.IsAlive(owner) ||
-            HasComp<GhostComponent>(owner) || _containers.IsEntityOrParentInContainer(owner))
-            return "Нужен живой персонаж вне контейнера.";
+    private void SaveSelection() => _storage.Save("selection.json", JsonSerializer.Serialize(_selection, CompanionJson.Pretty));
 
-        CompanionCard card;
-        CompanionApi? api;
+    private void FlushUsage()
+    {
+        if (!_usageDirty)
+            return;
+        _usageDirty = false;
         try
         {
-            var path = Environment.GetEnvironmentVariable("WEGA_RP_CARD");
-            card = string.IsNullOrWhiteSpace(path) ? new CompanionCard() :
-                new FileInfo(path).Length <= 65536 ? CompanionCard.Parse(File.ReadAllText(path)) :
-                throw new InvalidDataException();
-            api = demo ? null : new CompanionApi(
-                Environment.GetEnvironmentVariable("WEGA_RP_URL"),
-                Environment.GetEnvironmentVariable("WEGA_RP_MODEL"),
-                Environment.GetEnvironmentVariable("WEGA_RP_KEY"));
+            _storage.Save("usage.json", _usage.ToJson());
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException
-            or ArgumentException or JsonException or NotSupportedException)
+        catch (IOException e)
         {
-            return "Проверь WEGA_RP_CARD, WEGA_RP_URL и WEGA_RP_MODEL. Для проверки без API набери companion demo.";
+            Log.Warning($"Companion: статистика не сохранена: {e.Message}");
         }
-
-        var bot = SpawnAtPosition("MobCivilian", Transform(owner).Coordinates);
-        _active = new Session(owner, actor.PlayerSession, bot, card, api);
-        var sex = card.Male ? Sex.Male : Sex.Female;
-        var profile = HumanoidCharacterProfile.DefaultWithSpecies(sex: sex).WithName(card.Name)
-            .WithGender(card.Male ? Gender.Male : Gender.Female).WithAge(28);
-        profile.Voice = card.Male ? "MaleHuman" : "FemaleHuman";
-        profile.TTSVoice = HumanoidProfileSystem.DefaultSexVoice[sex];
-        _body.ApplyProfileTo(bot, profile);
-        _profiles.ApplyProfileTo(bot, profile);
-        _meta.SetEntityName(bot, card.Name);
-        RemComp<SatiationComponent>(bot);
-        EnsureComp<ActiveNPCComponent>(bot);
-        EnsureComp<RoleplayCompanionComponent>(bot);
-        return $"{card.Name} рядом. " + (demo ? "Демо без сети." : "API включён для твоих реплик.") +
-            " Скажи что-нибудь или напиши /me кивает.";
     }
 
-    public EntityUid? CurrentBot => _active?.Bot;
-    public int TurnCount => _active?.Chat.Requests ?? 0;
-    public int MemoryCount => _active?.Chat.Count ?? 0;
+    /// <summary>Opened on first use: most servers never need it.</summary>
+    private MemoryStore? Memories()
+    {
+        if (_memories != null)
+            return _memories;
+        try
+        {
+            return _memories = new MemoryStore(_storage.DiskPath == null ? ":memory:" : Path.Combine(_storage.DiskPath, "memory.db"));
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException e)
+        {
+            Log.Error($"Companion: база воспоминаний недоступна: {e.Message}");
+            return null;
+        }
+    }
 
-    public string Status() => _active is not { } s ? "Сеанс не запущен." :
-        $"{s.Card.Name} ({(s.Api == null ? "демо" : "API")}) · {s.State} · " +
-        $"ходов {s.Chat.Requests}, событий в памяти {s.Chat.Count}/12.";
+    private ILlmProvider CreateProvider(CompanionSettings settings)
+    {
+        if (ProviderOverride != null)
+            return ProviderOverride(settings);
+        return settings.Provider == "mock"
+            ? new MockLlmProvider { Delay = TimeSpan.FromSeconds(0.4) }
+            : new HttpLlmProvider(settings, _storage.Secrets.Load());
+    }
 
-    public void Stop(bool removeBody = true)
+    // ---- Life cycle --------------------------------------------------------------------------------------------
+
+    internal string Start(ICommonSession player, bool mock = false)
+    {
+        if (_active != null)
+            return "Персонаж уже вызван. Сначала убери его.";
+        if (player.AttachedEntity is not { } owner || !_mobs.IsAlive(owner) || HasComp<GhostComponent>(owner) ||
+            _containers.IsEntityOrParentInContainer(owner))
+            return "Нужно быть в раунде живым персонажем и не внутри контейнера.";
+
+        var settings = _settings.Clone();
+        if (mock)
+            settings.Provider = "mock";
+        CharacterCard card;
+        Persona persona;
+        var books = new List<Lorebook>();
+        ILlmProvider provider;
+        ConversationState? saved = null;
+        string saveId;
+        try
+        {
+            if (_storage.Read(CompanionStorage.Characters, _selection.Character) is not { } cardJson)
+                return "Не выбран персонаж. Открой панель и выбери или импортируй карточку.";
+            card = CharacterCard.Parse(cardJson);
+            persona = _storage.Read(CompanionStorage.Personas, _selection.Persona) is { } personaJson
+                ? Persona.Parse(personaJson) : new Persona();
+            foreach (var id in _selection.Lorebooks)
+            {
+                if (_storage.Read(CompanionStorage.Lorebooks, id) is { } bookJson)
+                    books.Add(Lorebook.Parse(bookJson, id));
+            }
+
+            if (persona.Name.Length == 0)
+                persona.Name = Name(owner);
+            saveId = CompanionStorage.Id($"{card.Name}-{persona.Name}-{_selection.Scenario}");
+            if (settings.Resume && _storage.Read(CompanionStorage.Sessions, saveId) is { } state)
+                saved = ConversationState.Parse(state);
+            provider = CreateProvider(settings);
+        }
+        catch (LlmException e)
+        {
+            return e.Message + " Открой раздел «Настройки» → «Нейросеть».";
+        }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException)
+        {
+            return $"Не удалось загрузить данные: {e.Message}";
+        }
+
+        var profile = LoadBody(card, player);
+        var bot = SpawnBody(card, profile, owner, settings);
+        var mind = new Conversation(card, persona, books, settings, Memories(), _selection.Scenario, profile.Species,
+            _tokens, new System.Random(_random.Next()), _clock.CurTime);
+        if (saved != null)
+        {
+            mind.Import(saved);
+            mind.Notice(_clock.CurTime, "Прошло время, вы снова встретились.");
+        }
+
+        _usage.ResetSession();
+        _active = new Session
+        {
+            User = player.UserId,
+            Bot = bot,
+            Mind = mind,
+            Card = card,
+            Settings = settings,
+            Provider = provider,
+            SaveId = saveId,
+            NextIdle = _clock.CurTime + TimeSpan.FromSeconds(20),
+            NextSave = _clock.CurTime + TimeSpan.FromMinutes(1),
+        };
+        SetPartner(_active, owner);
+        if (settings.Greeting && saved == null)
+        {
+            Enqueue(_active, mind.Greeting());
+            _active.NextStep = _clock.CurTime + TimeSpan.FromSeconds(1);
+        }
+
+        Log.Info($"Companion started: {provider.Name}");
+        return $"{card.DisplayName} рядом. Провайдер: {provider.Name}." + (saved != null ? " Прошлая сцена восстановлена." : "");
+    }
+
+    private EntityUid SpawnBody(CharacterCard card, HumanoidCharacterProfile profile, EntityUid owner, CompanionSettings settings)
+    {
+        ProtoId<JobPrototype>? job = _prototypes.TryIndex<JobPrototype>(card.Job, out var proto) && proto.JobEntity == null
+            ? card.Job : "Passenger";
+        var bot = _spawning.SpawnPlayerMob(FreeSpot(owner), job, profile, _station.GetOwningStation(owner));
+        EnsureComp<RoleplayCompanionComponent>(bot);
+        EnsureComp<ActiveNPCComponent>(bot);
+        // Without a player the game marks the body as disconnected and puts it to sleep forever after ten minutes.
+        RemComp<SSDIndicatorComponent>(bot);
+        RemComp<MindExaminableComponent>(bot);
+        if (settings.DisableNeeds)
+            RemComp<SatiationComponent>(bot);
+        return bot;
+    }
+
+    private HumanoidCharacterProfile LoadBody(CharacterCard card, ICommonSession player)
+    {
+        if (card.Body.Length > 0)
+        {
+            try
+            {
+                using var stream = new MemoryStream(Encoding.UTF8.GetBytes(card.Body));
+                return HumanoidCharacterProfile.FromStream(stream, player).WithName(card.Name);
+            }
+            catch (Exception e)
+            {
+                // The profile reader throws many different exceptions on damaged or outdated data.
+                Log.Warning($"Companion: внешность не прочитана ({e.GetType().Name}), взято стандартное тело.");
+            }
+        }
+
+        var sex = card.Male ? Sex.Male : Sex.Female;
+        var profile = HumanoidCharacterProfile.DefaultWithSpecies(sex: sex).WithName(card.Name)
+            .WithGender(card.Male ? Gender.Male : Gender.Female).WithAge(card.Age);
+        profile.Voice = card.Male ? "MaleHuman" : "FemaleHuman";
+        profile.TTSVoice = HumanoidProfileSystem.DefaultSexVoice[sex];
+        return profile;
+    }
+
+    public string Stop(string reason = "Убран", bool removeBody = true)
     {
         if (_active is not { } s)
-            return;
+            return "Персонаж не вызван.";
+        SaveSession(s);
         _active = null;
         s.Cancel.Cancel();
         s.Cancel.Dispose();
-        if (!removeBody || TerminatingOrDeleted(s.Bot))
-            return;
-        StopWalking(s);
-        // Never delete a body possessed by a player. Return picked-up items before despawning.
-        if (HasComp<ActorComponent>(s.Bot))
+        FlushUsage();
+        if (s.Partner is { } partner)
+            RemComp<CompanionPartnerComponent>(partner);
+        if (removeBody && !TerminatingOrDeleted(s.Bot))
         {
+            StopWalking(s);
             RemComp<RoleplayCompanionComponent>(s.Bot);
             RemComp<ActiveNPCComponent>(s.Bot);
-            return;
+            // Never delete a body possessed by a player, and give back whatever was picked up.
+            if (!HasComp<ActorComponent>(s.Bot))
+            {
+                foreach (var item in s.Carried.Where(i => !TerminatingOrDeleted(i) && _hands.IsHolding(s.Bot, i)))
+                    _hands.TryDrop(s.Bot, item, checkActionBlocker: false);
+                QueueDel(s.Bot);
+            }
         }
-        if (s.Held is { } held && !TerminatingOrDeleted(held) && _hands.GetActiveItem(s.Bot) == held)
-            _hands.TryDrop(s.Bot, held, checkActionBlocker: false);
-        QueueDel(s.Bot);
+
+        return $"{s.Card.DisplayName}: {reason.ToLowerInvariant()}. Сцена сохранена.";
     }
 
-    private bool Connected(Session s) =>
-        !TerminatingOrDeleted(s.Owner) && !TerminatingOrDeleted(s.Bot) &&
-        s.Player.AttachedEntity == s.Owner && TryComp<ActorComponent>(s.Owner, out var actor) &&
-        actor.PlayerSession == s.Player && !HasComp<ActorComponent>(s.Bot) &&
-        HasComp<RoleplayCompanionComponent>(s.Bot);
-
-    private bool CanConverse(Session s) => _mobs.IsAlive(s.Bot) && _mobs.IsAlive(s.Owner) &&
-        !HasComp<GhostComponent>(s.Owner) && !_containers.IsEntityOrParentInContainer(s.Bot) &&
-        _examine.GetExaminerRange(s.Bot) > ExamineSystemShared.CritExamineRange &&
-        Visible(s.Bot, s.Owner, 6f);
-
-    private bool Visible(EntityUid bot, EntityUid other, float range) =>
-        !TerminatingOrDeleted(other) && !_containers.IsEntityOrParentInContainer(other) &&
-        Transform(bot).MapID == Transform(other).MapID &&
-        _examine.InRangeUnOccluded(bot, other, MathF.Min(range, _examine.GetExaminerRange(bot)));
-
-    private void OnLine(PlayerLocalLine ev)
+    private void SaveSession(Session s)
     {
-        if (_active is not { } s || ev.Speaker != s.Owner || !Connected(s) || !CanConverse(s))
-            return;
-        if (ev.Kind == InGameICChatType.Speak && _sound.GetSoundInsulation(s.Owner, s.Bot) > 0.1f)
-            return;
-        s.Chat.Input(_clock.CurTime, ev.Kind == InGameICChatType.Emote ? "me" : "say", ev.Message);
-        s.State = "Собираю сообщения";
+        s.NextSave = _clock.CurTime + TimeSpan.FromMinutes(1);
+        try
+        {
+            _storage.Write(CompanionStorage.Sessions, s.SaveId, s.Mind.Export().ToJson());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log.Warning($"Companion: сцена не сохранена: {e.Message}");
+        }
     }
 
-    private void OnTouch(EntityUid uid, RoleplayCompanionComponent component, InteractHandEvent ev)
-    {
-        if (_active is { } s && uid == s.Bot && ev.User == s.Owner && Connected(s) && CanConverse(s))
-            s.Chat.Input(_clock.CurTime, "touch", "Собеседник касается тебя рукой.");
-    }
+    public EntityUid? CurrentBot => _active?.Bot;
+    internal Conversation? CurrentMind => _active?.Mind;
+    internal string CurrentState => _active?.State ?? "";
+    internal UsageTracker Usage => _usage;
+    internal CompanionSettings Settings => _settings;
+    internal CompanionStorage Storage => _storage;
+    internal CompanionSelection Selection => _selection;
+
+    // ---- Main loop ---------------------------------------------------------------------------------------------
 
     public override void Update(float frameTime)
     {
         base.Update(frameTime);
         if (_active is not { } s)
             return;
-        if (!Connected(s) || _mobs.IsDead(s.Bot) || _mobs.IsDead(s.Owner))
+        if (TerminatingOrDeleted(s.Bot) || HasComp<ActorComponent>(s.Bot))
         {
-            Stop();
+            Stop("Тело больше не доступно");
             return;
         }
 
         var now = _clock.CurTime;
-        if (s.Request is { } task)
+        RefreshPartner(s);
+        if (now >= s.NextSave)
         {
-            if (!task.IsCompleted)
-                return;
-            s.Request = null;
-            if (!task.IsCompletedSuccessfully)
-            {
-                var cause = task.Exception?.GetBaseException();
-                s.State = cause is HttpRequestException http ? $"Ошибка HTTP {http.StatusCode}" :
-                    task.IsCanceled ? "Запрос отменён или истекло время ожидания" : "Некорректный ответ API";
-                Log.Warning($"Companion: {s.State}. Cooldown 30s.");
-                s.Chat.Backoff(now);
-                return;
-            }
-            if (!CanConverse(s))
-            {
-                s.Chat.LeaveScene();
-                s.State = "Собеседник недоступен";
-                return;
-            }
-            if (!s.Chat.Pending)
-            {
-                foreach (var step in task.GetAwaiter().GetResult())
-                    s.Steps.Enqueue(step);
-                s.State = s.Steps.Count == 0 ? "Молчит" : "Выполняю действия";
-            }
+            SaveSession(s);
+            FlushUsage();
         }
 
+        if (!_mobs.IsAlive(s.Bot))
+        {
+            Interrupt(s, silent: true);
+            s.State = "Без сознания";
+        }
+
+        PollRequest(s, now);
+        if (!_mobs.IsAlive(s.Bot))
+            return;
+
+        FlushEmotes(s);
+        UpdateOffer(s, now);
         if (s.Steps.Count > 0)
         {
             if (now >= s.NextStep)
                 ExecuteNext(s, now);
             return;
         }
-        if (!s.Chat.Ready(now))
+
+        UpdateFollow(s);
+        if (s.Request != null)
             return;
-        if (!CanConverse(s))
+
+        var present = IsPresent(s, needSight: !s.Mind.Pending);
+        if (s.Mind.Ready(now, present))
+            Think(s, now);
+        else if (present && !s.Mind.Pending)
+            Idle(s, now);
+
+        if (s.Request == null && s.Steps.Count == 0)
+            s.State = s.Mind.Paused is { } paused ? $"Пауза: {paused}" : present ? "Ждёт" : "Рядом никого, запросы не отправляются";
+    }
+
+    private void RefreshPartner(Session s)
+    {
+        EntityUid? current = _players.TryGetSessionById(s.User, out var player) && player.Status == SessionStatus.InGame
+            ? player.AttachedEntity : null;
+        if (current != s.Partner)
+            SetPartner(s, current);
+    }
+
+    private void SetPartner(Session s, EntityUid? partner)
+    {
+        if (s.Partner is { } old && !TerminatingOrDeleted(old))
+            RemComp<CompanionPartnerComponent>(old);
+        s.Partner = partner;
+        if (partner is { } uid)
+            EnsureComp<CompanionPartnerComponent>(uid);
+    }
+
+    private void Think(Session s, TimeSpan now)
+    {
+        var utc = DateTime.UtcNow;
+        if (_usage.Blocked(s.Settings, utc) is { } limit)
         {
-            s.State = "Собеседник недоступен";
-            s.Chat.LeaveScene();
+            s.Mind.Pause(limit);
+            s.LastError = limit;
             return;
         }
 
-        var scene = Observe(s);
-        var turn = s.Chat.Begin(now, scene);
-        s.State = "Ожидаю ответ";
-        if (s.Api == null)
-            s.Request = Task.FromResult(CompanionApi.Demo(s.Chat.LastInput, turn.Idle, scene, s.Chat.LastText));
-        else
-            s.Request = s.Api.Respond(turn.System, turn.User, scene, s.Cancel.Token);
+        var turn = s.Mind.Begin(now, Observe(s));
+        s.Turn = turn;
+        s.State = "Думает";
+        _usage.Started(utc);
+        _usageDirty = true;
+        // Task.Run keeps even the synchronous part of the provider away from the game thread.
+        var provider = s.Provider;
+        var token = s.Cancel.Token;
+        s.Request = Task.Run(() => provider.Complete(turn.Request, token), token);
     }
+
+    private void PollRequest(Session s, TimeSpan now)
+    {
+        if (s.Request is not { IsCompleted: true } task || s.Turn is not { } turn)
+            return;
+        s.Request = null;
+        s.Turn = null;
+        var utc = DateTime.UtcNow;
+        _usageDirty = true;
+        try
+        {
+            var result = task.GetAwaiter().GetResult();
+            _usage.Finished(s.Settings, result.Usage.Reported ? result.Usage : Guess(turn, result), result.Latency, utc);
+            s.LastReply = result.Content;
+            var reply = s.Mind.Accept(turn, result);
+            s.Notes.Clear();
+            s.Notes.AddRange(reply.Notes);
+            s.LastError = "";
+            if (_mobs.IsAlive(s.Bot))
+                Enqueue(s, reply.Steps);
+            s.NextStep = now;
+            s.State = reply.Steps.Count == 0 ? "Молчит" : "Действует";
+        }
+        catch (LlmException e)
+        {
+            _usage.Failed(s.Settings, e.Usage, utc);
+            var again = s.Mind.Fail(now, turn, e);
+            s.LastError = e.Message;
+            s.State = e.Message;
+            Log.Warning($"Companion: {e.Kind}: {e.Message} {(again ? "Будет повтор." : "")}");
+        }
+        catch (OperationCanceledException)
+        {
+            s.State = "Запрос отменён";
+        }
+        catch (Exception e)
+        {
+            // A provider bug must not kill the server tick.
+            Log.Error($"Companion: неожиданная ошибка провайдера: {e.GetType().Name}");
+            s.LastError = "Внутренняя ошибка обращения к провайдеру.";
+            s.Mind.Fail(now, turn, new LlmException(LlmError.Server, s.LastError));
+        }
+    }
+
+    private LlmUsage Guess(Turn turn, LlmResult result) =>
+        new(turn.Report.Total, _tokens.Count(result.Content), 0, turn.Report.Total, 0, false);
+
+    /// <summary>Settings of a running companion change at once, except those fixed when the body was created.</summary>
+    internal string? ApplySettings(CompanionSettings settings)
+    {
+        _settings = settings;
+        _storage.Save("settings.json", settings.ToJson());
+        return _active == null ? null : "Настройки сохранены. Чтобы применить их к персонажу, вызови его заново.";
+    }
+
+    internal void ResumeRequests()
+    {
+        if (_active is not { } s)
+            return;
+        // Limits are the usual reason for a pause, so new limits apply immediately.
+        s.Settings.SessionUsd = _settings.SessionUsd;
+        s.Settings.DailyUsd = _settings.DailyUsd;
+        s.Settings.HourlyRequests = _settings.HourlyRequests;
+        s.LastError = "";
+        s.Mind.Resume();
+    }
+
+    internal void PauseRequests() => _active?.Mind.Pause("остановлено вручную");
 }

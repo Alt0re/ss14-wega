@@ -33,19 +33,19 @@ public sealed partial class CompanionCommand : LocalizedEntityCommands
         {
             case "demo":
             case "start":
-                if (player.AttachedEntity is not { } owner)
+                if (player.AttachedEntity == null)
                 {
                     shell.WriteError("Зайди в раунд живым персонажем.");
                     return;
                 }
-                shell.WriteLine(_system.Start(owner, args[0] == "demo"));
+                shell.WriteLine(_system.Start(player, args[0] == "demo"));
                 break;
             case "stop":
                 _system.Stop();
                 shell.WriteLine("Сеанс завершён. История бота очищена.");
                 break;
             case "status":
-                shell.WriteLine(_system.Status());
+                shell.WriteLine(_system.CurrentState);
                 break;
             default:
                 shell.WriteLine(Help);
