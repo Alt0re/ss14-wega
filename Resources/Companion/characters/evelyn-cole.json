@@ -46,7 +46,7 @@
         "job": "MedicalDoctor",
         "male": false,
         "age": 29,
-        "body": ""
+        "body": "version: 2\nprofile:\n  _traitPreferences: []\n  _loadouts: {}\n  _jobPriorities:\n    Passenger: High\n  _antagPreferences: []\n  yellowFlavorText: \"\"\n  voice: FemaleHuman\n  tTSVoice: Maiev\n  tagsFlavorText: \"\"\n  status: No\n  species: Human\n  spawnPriority: None\n  sex: Female\n  redFlavorText: \"\"\n  preferenceUnavailable: SpawnAsOverflow\n  oOCFlavorText: \"\"\n  nSFWFlavorText: \"\"\n  name: Эвелин Коул\n  linksFlavorText: \"\"\n  height: 175\n  greenFlavorText: \"\"\n  gender: Female\n  flavorText: \"\"\n  characterFlavorText: \"\"\n  barkVoice: BarksGoonSpeak1\n  appearance:\n    skinColor: '#FFE1CCFF'\n    markings:\n      Head:\n        Hair:\n        - markingColor:\n          - '#2B211DFF'\n          markingId: HumanHairBun3\n    eyeColor: '#5B6F78FF'\n  age: 29\nforkId: \"\"\n...\n"
       }
     }
   }

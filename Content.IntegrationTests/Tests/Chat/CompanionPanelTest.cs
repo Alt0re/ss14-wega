@@ -114,6 +114,7 @@ public sealed class CompanionPanelTest : GameTest
         {
             Assert.That(_window!._body?.IsOpen, Is.True);
             var editor = _window._body!.ContentsContainer.Children.OfType<HumanoidProfileEditor>().Single();
+            Assert.That(editor.Profile!.Sex, Is.EqualTo(Content.Shared.Humanoid.Sex.Female), "Редактор должен начинать с данных карточки");
             editor.Profile = editor.Profile!.WithSpecies("Vulpkanin");
             _window.SaveBody("рина", editor.Profile);
         });
@@ -180,6 +181,19 @@ public sealed class CompanionPanelTest : GameTest
         await Client.WaitPost(() => _window!.Close());
         await RunTicksSync(10);
         await Client.WaitAssertion(() => Assert.That(Windows.OfType<CompanionWindow>(), Is.Empty));
+    }
+
+    [Test]
+    public async Task SampleBodyIsReadable()
+    {
+        await Server.WaitAssertion(() =>
+        {
+            var card = CharacterCard.Parse(_companion.Storage.Read(CompanionStorage.Characters, "evelyn-cole")!);
+            using var stream = new MemoryStream(Encoding.UTF8.GetBytes(card.Body));
+            var body = Content.Shared.Preferences.HumanoidCharacterProfile.FromStream(stream, ServerSession!);
+            Assert.That(body.Age, Is.EqualTo(29));
+            Assert.That(body.Appearance.Markings.Values.SelectMany(l => l.Values).SelectMany(m => m), Is.Not.Empty, "Причёска не прошла проверку игры");
+        });
     }
 
     [Test]

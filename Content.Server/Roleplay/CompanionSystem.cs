@@ -105,6 +105,7 @@ public sealed partial class CompanionSystem : EntitySystem
         public EntityCoordinates? WalkSpot;
         public TimeSpan WalkUntil;
         public bool Walking;
+        public TimeSpan NextFollow;
         public TimeSpan? WalkRetry;
         public bool WalkRetried;
         public int SpotTries;

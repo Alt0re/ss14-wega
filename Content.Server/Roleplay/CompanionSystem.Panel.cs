@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Content.Shared.Preferences;
 using Content.Shared.Roleplay;
 using Content.Shared.Roles;
 
@@ -281,7 +282,7 @@ public sealed partial class CompanionSystem
             case PanelOp.ExportCharacter:
                 return Ok(ReadCard(r.Id).ToJson());
             case PanelOp.OpenBody:
-                return Ok(ReadCard(r.Id).Body);
+                return Ok(BodyText(LoadBody(ReadCard(r.Id), panel.Player)));
             case PanelOp.SaveBody:
             {
                 if (r.Text.Length > 200_000)
@@ -540,6 +541,13 @@ public sealed partial class CompanionSystem
     private ConversationState? LastState(CompanionEui panel) =>
         _storage.Read(CompanionStorage.Sessions, SaveId(ReadCard(_selection.Character), PersonaName(panel))) is { } json ? ConversationState.Parse(json) : null;
 
+    private static string BodyText(HumanoidCharacterProfile profile)
+    {
+        using var text = new StringWriter();
+        profile.ToDataNode().Write(text);
+        return text.ToString();
+    }
+
     private CompanionPanelReply MemoryReply(CompanionEui panel, string text = "")
     {
         var scope = Scope(panel);
@@ -548,7 +556,7 @@ public sealed partial class CompanionSystem
             .Select(m => new PanelItem(m.Id.ToString(CultureInfo.InvariantCulture), m.Text,
                 $"{kinds.GetValueOrDefault(m.Kind, "Событие")}, {m.Created.ToLocalTime():dd.MM.yyyy}", m.Pinned)).ToList();
         var summary = _active != null ? string.Join('\n', _active.Mind.Summaries) : string.Join('\n', LastState(panel)?.Summaries ?? []);
-        var who = $"Помнит: {scope.Character}. О ком: {scope.Player}." + (scope.Scenario.Length > 0 ? $" Сценарий: {scope.Scenario}." : "");
+        var who = $"Помнит: {_active?.Card.Name ?? ReadCard(_selection.Character).Name}. О ком: {PersonaName(panel)}." + (scope.Scenario.Length > 0 ? $" Сценарий: {scope.Scenario}." : "");
         var form = new List<PanelField>
         {
             new("who", "", who, text, PanelFieldKind.Text, "", []),

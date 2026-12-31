@@ -252,6 +252,27 @@ public sealed class CompanionTest : GameTest
         await Until(() => Remembers("do", "follow"), "следование");
         await Server.WaitPost(() => _xform.SetCoordinates(_owner, At(-6, -6)));
         await Until(() => BotTo(_owner) < 2.5f, "догнать игрока");
+        // Watch the way it moves, not only where it ends up.
+        await RunSeconds(1);
+        var last = Vector2.Zero;
+        var moved = 0f;
+        await Server.WaitPost(() => last = _xform.GetWorldPosition(_bot));
+        for (var i = 0; i < 90; i++)
+        {
+            await RunTicksSync(1);
+            await Server.WaitPost(() =>
+            {
+                var here = _xform.GetWorldPosition(_bot);
+                moved += Vector2.Distance(last, here);
+                last = here;
+            });
+        }
+
+        await Server.WaitAssertion(() =>
+        {
+            Assert.That(moved, Is.LessThan(0.3f), "Дойдя, должен стоять, а не топтаться");
+            Assert.That(BotTo(_owner), Is.InRange(0.8f, 2.9f), "Идёт следом, но не встаёт на ту же клетку");
+        });
         await Turn("""{"do":"stop"}""");
         await Until(() => Remembers("do", "stop"), "остановка");
         await Server.WaitPost(() => _xform.SetCoordinates(_owner, At(-2, -6)));

@@ -205,6 +205,9 @@ public sealed partial class CompanionSystem
 
     private void Enqueue(Session s, IEnumerable<Step> steps, bool idle = false)
     {
+        // Walking after the player must not be taken for the walk of the new step.
+        if (s.Steps.Count == 0)
+            StopWalking(s);
         s.IdleSteps = idle;
         s.Spoke = false;
         foreach (var step in steps)
@@ -830,8 +833,21 @@ public sealed partial class CompanionSystem
         }
 
         if (s.Walking)
+        {
+            // Steering blends directions between ticks and slides past the point of arrival, so stop the body right here.
+            if (Distance(s.Bot, leader) <= FollowRange && _interaction.InRangeUnobstructed(s.Bot, leader, FollowRange + 0.5f))
+                StopWalking(s);
+            else if (!TryComp<NPCSteeringComponent>(s.Bot, out var steering) || steering.Status == SteeringStatus.NoPath)
+            {
+                // A door was closed for a moment or the leader stands on something. Try again a little later.
+                StopWalking(s);
+                s.NextFollow = _clock.CurTime + TimeSpan.FromSeconds(1);
+            }
+
             return;
-        if (Distance(s.Bot, leader) <= FollowRange + 0.6f)
+        }
+
+        if (_clock.CurTime < s.NextFollow || Distance(s.Bot, leader) <= FollowRange + 1)
             return;
         if (StandUp(s, _clock.CurTime).Item1 != Progress.Done)
             return;
